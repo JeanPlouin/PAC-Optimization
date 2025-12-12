@@ -38,9 +38,8 @@ merged['temp_retour'] = pd.to_numeric(merged['state_retour'], errors='coerce')
 # delta flow
 merged['delta_flow'] = merged['temp_depart'] - merged['temp_retour']
 
-# pac active threshold
-threshold = 0.8
-merged['pac_active'] = merged['delta_flow'] > threshold
+# pac active threshold - heating when water temp increases
+merged['pac_active'] = merged['temp_depart'].diff().fillna(0) > 0
 
 # compute dt in hours and temperature derivative
 merged['dt_h'] = merged['last_changed'].diff().dt.total_seconds().div(3600).fillna(0)
@@ -52,13 +51,9 @@ merged['group'] = (merged['pac_flag'] != merged['pac_flag'].shift(1)).cumsum()
 
 phases = []
 for g, grp in merged.groupby('group'):
-    if grp['pac_active'].sum() / len(grp) < 0.5:
-        continue
     start = grp['last_changed'].iloc[0]
     end = grp['last_changed'].iloc[-1]
     duration_h = (end - start).total_seconds() / 3600.0
-    if duration_h < 0.5:
-        continue
     temps = grp['temp_salon'].ffill().bfill().values
     times = grp['last_changed'].values
     if len(temps) < 2:
@@ -66,10 +61,12 @@ for g, grp in merged.groupby('group'):
     temp0 = temps[0]
     temp1 = temps[-1]
     deltaT = temp1 - temp0
-    if pd.isna(deltaT) or deltaT <= 0:
+    if pd.isna(deltaT):
         continue
     rate = deltaT / duration_h if duration_h > 0 else np.nan
     mean_ext = grp['temp_ext'].mean()
+    mean_depart = grp['temp_depart'].mean()
+    mean_retour = grp['temp_retour'].mean()
 
     # calcul précis du temps pour passer de 16 -> 19 par interpolation si la phase couvre ces valeurs
     def interp_time_for_target(target):
@@ -94,10 +91,10 @@ for g, grp in merged.groupby('group'):
         if time_to_gain_3C_h <= 0 or time_to_gain_3C_h > 200:  # seuils ajustables
             time_to_gain_3C_h = None
 
-    phases.append((start, end, duration_h, deltaT, rate, mean_ext, time_to_gain_3C_h))
+    phases.append((start, end, duration_h, deltaT, rate, mean_ext, time_to_gain_3C_h, temp0, temp1, mean_depart, mean_retour))
 
 phases_df = pd.DataFrame(phases, columns=[
-    'start','end','duration_h','deltaT','rate','mean_ext','time_to_gain_3C'
+    'start','end','duration_h','deltaT','rate','mean_ext','time_to_gain_3C','temp_start','temp_end','mean_depart','mean_retour'
 ])
 # supprimer les phases sans mean_ext ou rate (nécessaires pour la régression)
 phases_df = phases_df.dropna(subset=['mean_ext','rate']).reset_index(drop=True)
@@ -106,11 +103,12 @@ if len(phases_df)==0:
     print("No valid heating phases found. Consider lowering threshold or inspecting data.")
     sys.exit(1)
 
-X = phases_df[['mean_ext']].to_numpy()
+X = phases_df[['mean_ext', 'temp_start']].to_numpy()
 y = phases_df['rate'].to_numpy()
 reg = LinearRegression().fit(X,y)
 a = reg.intercept_
 b = reg.coef_[0]
+c = reg.coef_[1]
 
 # après le calcul de la regression (a,b)
 r2 = reg.score(X, y)
@@ -118,9 +116,13 @@ r2 = reg.score(X, y)
 # Scatter des données réelles + droite de régression
 plt.figure(figsize=(8,6))
 plt.scatter(phases_df['mean_ext'], phases_df['rate'], alpha=0.7, color='C0', label='Données réelles')
+# Pour la visualisation, on fixe temp_start à sa moyenne pour la ligne
+temp_start_mean = phases_df['temp_start'].mean()
 xs = np.linspace(phases_df['mean_ext'].min(), phases_df['mean_ext'].max(), 200).reshape(-1,1)
-ys = reg.predict(xs)
-plt.plot(xs.ravel(), ys, color='C3', linewidth=2, label=f'Regression: rate={a:.3f} + {b:.3f}·T_ext\nR²={r2:.3f}')
+temp_starts = np.full(xs.shape, temp_start_mean)
+X_pred = np.column_stack((xs.ravel(), temp_starts))
+ys = reg.predict(X_pred)
+plt.plot(xs.ravel(), ys, color='C3', linewidth=2, label=f'Regression: rate={a:.3f} + {b:.3f}·T_ext + {c:.3f}·T_start\n(moyenne T_start={temp_start_mean:.1f})')
 
 plt.xlabel('Température extérieure moyenne (°C)')
 plt.ylabel('Vitesse de chauffage (°C/h)')
@@ -146,7 +148,7 @@ labels = ["[{};{})".format(int(b), int(b+1)) for b in bins[:-1]]
 phases_df['ext_bin'] = pd.cut(phases_df['mean_ext'], bins=bins, right=False, labels=labels)
 
 # grouper en prenant la moyenne du time_to_gain_3C (ignorer les NaN)
-grouped = phases_df.groupby('ext_bin').agg(
+grouped = phases_df.groupby('ext_bin', observed=False).agg(
     count=('rate','size'),
     mean_rate=('rate','mean'),
     mean_deltaT=('deltaT','mean'),
@@ -221,6 +223,14 @@ print("Saved time-to-gain histogram to time_to_gain_3C_hist.png")
 
 # affichage clair des résultats (avec les valeurs calculées)
 print(f"Found {len(phases_df)} valid heating phases")
-print("Regression: rate = a + b * T_ext")
+print("Regression: rate = a + b * T_ext + c * T_start")
 print(f"a (intercept) = {a:.4f} °C/h")
-print(f"b (coef per °C) = {b:.4f} °C/h per °C")
+print(f"b (coef per °C ext) = {b:.4f} °C/h per °C")
+print(f"c (coef per °C start) = {c:.4f} °C/h per °C")
+print(f"R² = {r2:.3f}")
+
+# Calcul des corrélations
+corr_cols = ['duration_h', 'deltaT', 'rate', 'mean_ext', 'temp_start', 'temp_end']
+corr = phases_df[corr_cols].corr()
+print("\nMatrice de corrélation :")
+print(corr)
