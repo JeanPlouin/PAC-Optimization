@@ -2,6 +2,7 @@
 import pandas as pd
 import numpy as np
 from sklearn.linear_model import LinearRegression
+from sklearn.preprocessing import PolynomialFeatures
 import sys
 import matplotlib.pyplot as plt
 
@@ -63,6 +64,14 @@ for g, grp in merged.groupby('group'):
     deltaT = temp1 - temp0
     if pd.isna(deltaT):
         continue
+    # Filtre : température de départ < 19°C
+    if temp0 >= 19:
+        continue
+    # Filtre : augmentation de température d'eau d'au moins 1°C
+    depart_start = grp['temp_depart'].iloc[0]
+    depart_end = grp['temp_depart'].iloc[-1]
+    if depart_end - depart_start < 1:
+        continue
     rate = deltaT / duration_h if duration_h > 0 else np.nan
     mean_ext = grp['temp_ext'].mean()
     mean_depart = grp['temp_depart'].mean()
@@ -105,13 +114,22 @@ if len(phases_df)==0:
 
 X = phases_df[['mean_ext', 'temp_start']].to_numpy()
 y = phases_df['rate'].to_numpy()
-reg = LinearRegression().fit(X,y)
-a = reg.intercept_
-b = reg.coef_[0]
-c = reg.coef_[1]
 
-# après le calcul de la regression (a,b)
-r2 = reg.score(X, y)
+# Modèle polynomial degré 2 pour plus de précision
+poly = PolynomialFeatures(degree=2)
+X_poly = poly.fit_transform(X)
+reg = LinearRegression().fit(X_poly, y)
+r2 = reg.score(X_poly, y)
+
+# Coefficients
+coefs = reg.coef_
+intercept = reg.intercept_
+feature_names = poly.get_feature_names_out(['T_ext', 'T_start'])
+print(f"Polynomial model: rate = {intercept:.4f}")
+for name, coef in zip(feature_names, coefs):
+    if coef != 0:
+        print(f" + {coef:.4f} * {name}")
+print(f"R² = {r2:.3f}")
 
 # Scatter des données réelles + droite de régression
 plt.figure(figsize=(8,6))
@@ -121,8 +139,9 @@ temp_start_mean = phases_df['temp_start'].mean()
 xs = np.linspace(phases_df['mean_ext'].min(), phases_df['mean_ext'].max(), 200).reshape(-1,1)
 temp_starts = np.full(xs.shape, temp_start_mean)
 X_pred = np.column_stack((xs.ravel(), temp_starts))
-ys = reg.predict(X_pred)
-plt.plot(xs.ravel(), ys, color='C3', linewidth=2, label=f'Regression: rate={a:.3f} + {b:.3f}·T_ext + {c:.3f}·T_start\n(moyenne T_start={temp_start_mean:.1f})')
+X_pred_poly = poly.transform(X_pred)
+ys = reg.predict(X_pred_poly)
+plt.plot(xs.ravel(), ys, color='C3', linewidth=2, label=f'Régression polynomiale (T_start={temp_start_mean:.1f})')
 
 plt.xlabel('Température extérieure moyenne (°C)')
 plt.ylabel('Vitesse de chauffage (°C/h)')
@@ -132,6 +151,26 @@ plt.legend()
 plt.tight_layout()
 plt.savefig('rate_vs_ext_regression.png', dpi=200)
 print("Saved regression plot to rate_vs_ext_regression.png")
+
+# Graphique 3D : rate en fonction de T_ext et T_start
+from mpl_toolkits.mplot3d import Axes3D
+fig = plt.figure(figsize=(10,8))
+ax = fig.add_subplot(111, projection='3d')
+ax.scatter(phases_df['mean_ext'], phases_df['temp_start'], phases_df['rate'], color='C0', label='Données réelles')
+
+# Surface de régression
+x_grid = np.linspace(phases_df['mean_ext'].min(), phases_df['mean_ext'].max(), 20)
+y_grid = np.linspace(phases_df['temp_start'].min(), phases_df['temp_start'].max(), 20)
+X_grid, Y_grid = np.meshgrid(x_grid, y_grid)
+Z_grid = reg.predict(poly.transform(np.column_stack((X_grid.ravel(), Y_grid.ravel())))).reshape(X_grid.shape)
+
+ax.plot_surface(X_grid, Y_grid, Z_grid, color='C3', alpha=0.5)
+ax.set_xlabel('T_ext (°C)')
+ax.set_ylabel('T_start (°C)')
+ax.set_zlabel('Rate (°C/h)')
+ax.set_title('Vitesse de chauffage en fonction de T_ext et T_start')
+plt.savefig('rate_3d_surface.png', dpi=200)
+print("Saved 3D surface plot to rate_3d_surface.png")
 
 # Save outputs
 phases_df.to_csv('phases_detected.csv', index=False)
@@ -223,10 +262,7 @@ print("Saved time-to-gain histogram to time_to_gain_3C_hist.png")
 
 # affichage clair des résultats (avec les valeurs calculées)
 print(f"Found {len(phases_df)} valid heating phases")
-print("Regression: rate = a + b * T_ext + c * T_start")
-print(f"a (intercept) = {a:.4f} °C/h")
-print(f"b (coef per °C ext) = {b:.4f} °C/h per °C")
-print(f"c (coef per °C start) = {c:.4f} °C/h per °C")
+print("Modèle polynomial pour prédire la vitesse de chauffage.")
 print(f"R² = {r2:.3f}")
 
 # Calcul des corrélations
